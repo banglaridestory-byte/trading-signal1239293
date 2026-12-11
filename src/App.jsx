@@ -345,20 +345,6 @@ export default function App() {
     return () => { cancelled = true }
   }, [])
 
-  if (sessionLoading) {
-    return (
-      <div className="app">
-        <div className="auth-wrap">
-          <div className="auth-card" style={{ textAlign: 'center' }}>
-            <div className="brand-mark" style={{ margin: '0 auto 16px' }}>TS</div>
-            <div style={{ color: '#d6d6d6', fontWeight: 600 }}>Loading...</div>
-            <div style={{ color: '#777', fontSize: 13, marginTop: 8 }}>Checking session</div>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
   const isAdmin = !!currentUser && currentUser.role === 'admin' && normalizeEmail(currentUser.email) === ADMIN_EMAIL
   const pendingUsers = useMemo(() => adminUsers.filter((u) => u.status === 'pending'), [adminUsers])
 
@@ -630,6 +616,20 @@ export default function App() {
   }
 
   /* ------------------------------ Render: Auth ------------------------------ */
+  if (sessionLoading) {
+    return (
+      <div className="app">
+        <div className="auth-wrap">
+          <div className="auth-card" style={{ textAlign: 'center' }}>
+            <div className="brand-mark" style={{ margin: '0 auto 16px' }}>TS</div>
+            <div style={{ color: '#d6d6d6', fontWeight: 600 }}>Loading...</div>
+            <div style={{ color: '#777', fontSize: 13, marginTop: 8 }}>Checking session</div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   if (!currentUser) {
     return (
       <div className="app">
