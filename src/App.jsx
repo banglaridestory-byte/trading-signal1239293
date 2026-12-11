@@ -3,6 +3,9 @@ import { AnimatePresence, motion } from 'framer-motion'
 
 /* ----------------------------- Constants/Utils ----------------------------- */
 const STORAGE_KEY = 'tsj_v1_data'
+const ADMIN_EMAIL = 'admin@thesecretxau.xyz'
+const ADMIN_PASSWORD = 'Amiya@1919'
+const ADMIN_NAME = 'Admin'
 
 const STATUS = {
   ACTIVE: 'Entry Active',
@@ -17,23 +20,98 @@ const emptyData = () => ({
   sessionUserId: null,
 })
 
+function ensureAdminAndNormalize(data) {
+  const base = data && typeof data === 'object' ? data : emptyData()
+  const rawUsers = Array.isArray(base.users) ? base.users : []
+  const now = Date.now()
+
+  // Normalize users and enforce role rules:
+  // - Only admin@thesecretxau.xyz is admin
+  // - Everyone else is a member (never admin)
+  const users = rawUsers.map((u) => {
+    const email = normalizeEmail(u?.email)
+    const isFixedAdmin = email === ADMIN_EMAIL
+    return {
+      id: String(u?.id || uid('user')),
+      name: String(u?.name || (isFixedAdmin ? ADMIN_NAME : 'User')).trim() || (isFixedAdmin ? ADMIN_NAME : 'User'),
+      email,
+      passwordHash: String(u?.passwordHash || ''),
+      role: isFixedAdmin ? 'admin' : 'member',
+      status: isFixedAdmin ? 'approved' : (u?.status === 'approved' || u?.status === 'rejected' ? u.status : 'pending'),
+      createdAt: Number(u?.createdAt) || now,
+    }
+  }).filter((u) => u.email)
+
+  // Ensure fixed admin exists
+  let admin = users.find((u) => u.email === ADMIN_EMAIL)
+  if (!admin) {
+    admin = {
+      id: uid('user'),
+      name: ADMIN_NAME,
+      email: ADMIN_EMAIL,
+      passwordHash: hashPassword(ADMIN_PASSWORD),
+      role: 'admin',
+      status: 'approved',
+      createdAt: now,
+    }
+    users.unshift(admin)
+  } else {
+    // Ensure fixed admin credentials/flags are correct
+    admin.name = admin.name || ADMIN_NAME
+    admin.role = 'admin'
+    admin.status = 'approved'
+    // If password hash is missing or doesn't match the configured admin password, reset it to the configured one.
+    if (admin.passwordHash !== hashPassword(ADMIN_PASSWORD)) {
+      // Only force-reset when it's clearly invalid/empty; but user asked to set this password.
+      // Force-set to ensure requested admin access works.
+      admin.passwordHash = hashPassword(ADMIN_PASSWORD)
+    }
+  }
+
+  // If any other user was marked admin, they were downgraded above.
+  // Also de-duplicate by email (keep first non-admin, but admin is fixed).
+  const seen = new Set()
+  const deduped = []
+  for (const u of users) {
+    if (seen.has(u.email)) continue
+    seen.add(u.email)
+    deduped.push(u)
+  }
+
+  const sessionUserId = deduped.some((u) => u.id === base.sessionUserId && u.status === 'approved')
+    ? base.sessionUserId
+    : null
+
+  const calls = Array.isArray(base.calls) ? base.calls : []
+  return { users: deduped, calls, sessionUserId }
+}
+
 function loadData() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return emptyData()
+    if (!raw) {
+      const seeded = ensureAdminAndNormalize({ ...emptyData(), calls: sampleCalls() })
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(seeded))
+      return seeded
+    }
     const parsed = JSON.parse(raw)
-    return {
+    const normalized = ensureAdminAndNormalize({
       users: Array.isArray(parsed.users) ? parsed.users : [],
       calls: Array.isArray(parsed.calls) ? parsed.calls : [],
       sessionUserId: parsed.sessionUserId || null,
-    }
+    })
+    // Persist normalization (fixes broken admin/role issues)
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized))
+    return normalized
   } catch {
-    return emptyData()
+    const seeded = ensureAdminAndNormalize({ ...emptyData(), calls: sampleCalls() })
+    return seeded
   }
 }
 
 function saveData(data) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+  const normalized = ensureAdminAndNormalize(data)
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized))
 }
 
 function uid(prefix = 'id') {
@@ -329,12 +407,10 @@ export default function App() {
 
   useEffect(() => { saveData(data) }, [data])
 
-  // Seed demo calls for a brand-new workspace (no users, no calls) so the UI isn't empty.
+  // Seed demo calls for a fresh workspace (no calls yet) so the UI isn't empty.
   useEffect(() => {
-    if (data.users.length === 0 && data.calls.length === 0) {
-      // don't auto-persist demo as "real" data beyond local state until user acts;
-      // but easier to persist so they see it consistently.
-      setData((d) => ({ ...d, calls: sampleCalls() }))
+    if (data.calls.length === 0) {
+      setData((d) => (d.calls.length === 0 ? { ...d, calls: sampleCalls() } : d))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -389,34 +465,32 @@ export default function App() {
     if (password.length < 6) return setAuthError('Password must be at least 6 characters.')
     if (password !== password2) return setAuthError('Passwords do not match.')
 
+    // Block public registration of the fixed admin email
+    if (email === ADMIN_EMAIL) {
+      return setAuthError('This email is reserved for the admin account. Please sign in instead.')
+    }
+
     const exists = data.users.some((u) => normalizeEmail(u.email) === email)
     if (exists) return setAuthError('An account with this email already exists.')
 
-    const isFirst = data.users.length === 0
     const newUser = {
       id: uid('user'),
       name,
       email,
       passwordHash: hashPassword(password),
-      role: isFirst ? 'admin' : 'member',
-      status: isFirst ? 'approved' : 'pending',
+      role: 'member',
+      status: 'pending',
       createdAt: Date.now(),
     }
 
     setData((d) => ({
       ...d,
       users: [...d.users, newUser],
-      sessionUserId: isFirst ? newUser.id : d.sessionUserId, // auto-login first admin
     }))
 
-    if (isFirst) {
-      setAuthNotice('')
-      setRegName(''); setRegEmail(''); setRegPassword(''); setRegPassword2('')
-    } else {
-      setAuthView('login')
-      setAuthNotice('Account created. Your account is pending admin approval before you can log in.')
-      setRegName(''); setRegEmail(''); setRegPassword(''); setRegPassword2('')
-    }
+    setAuthView('login')
+    setAuthNotice('Account created. Your account is pending admin approval before you can log in.')
+    setRegName(''); setRegEmail(''); setRegPassword(''); setRegPassword2('')
   }
 
   function handleLogin(e) {
@@ -425,6 +499,23 @@ export default function App() {
     setAuthNotice('')
     const email = normalizeEmail(loginEmail)
     const password = loginPassword
+
+    // Ensure the fixed admin can always sign in with the configured credentials.
+    if (email === ADMIN_EMAIL) {
+      if (password !== ADMIN_PASSWORD) return setAuthError('Incorrect password.')
+      setData((d) => {
+        const normalized = ensureAdminAndNormalize(d)
+        const admin = normalized.users.find((u) => u.email === ADMIN_EMAIL)
+        // Make sure stored hash matches configured password
+        const users = normalized.users.map((u) =>
+          u.email === ADMIN_EMAIL ? { ...u, passwordHash: hashPassword(ADMIN_PASSWORD), role: 'admin', status: 'approved', name: u.name || ADMIN_NAME } : u
+        )
+        return { ...normalized, users, sessionUserId: admin ? admin.id : null }
+      })
+      setLoginPassword('')
+      return
+    }
+
     const user = data.users.find((u) => normalizeEmail(u.email) === email)
     if (!user) return setAuthError('No account found for this email.')
     if (user.passwordHash !== hashPassword(password)) return setAuthError('Incorrect password.')
@@ -432,6 +523,13 @@ export default function App() {
       return setAuthError(user.status === 'pending'
         ? 'Your account is pending admin approval.'
         : 'Your account was rejected. Contact the admin.')
+    }
+    // Safety: never allow non-admin email to gain admin role
+    if (user.role === 'admin' && email !== ADMIN_EMAIL) {
+      setData((d) => ({
+        ...d,
+        users: d.users.map((u) => (u.id === user.id ? { ...u, role: 'member' } : u)),
+      }))
     }
     setData((d) => ({ ...d, sessionUserId: user.id }))
     setLoginPassword('')
@@ -518,12 +616,13 @@ export default function App() {
         if (!Array.isArray(next.users) || !Array.isArray(next.calls)) {
           throw new Error('Invalid backup file format.')
         }
-        // keep current session if possible
-        setData({
+        // keep current session if possible, but always normalize roles/admin
+        const normalized = ensureAdminAndNormalize({
           users: next.users,
           calls: next.calls.map(normalizeImportedCall).filter(Boolean),
-          sessionUserId: next.sessionUserId && next.users.some(u => u.id === next.sessionUserId && u.status === 'approved') ? next.sessionUserId : data.sessionUserId,
+          sessionUserId: next.sessionUserId && next.users.some(u => u.id === next.sessionUserId) ? next.sessionUserId : data.sessionUserId,
         })
+        setData(normalized)
         showNotice('Backup imported.')
       }
     } catch (err) {
@@ -557,11 +656,13 @@ export default function App() {
   function resetWorkspace() {
     const ok = window.confirm('Reset all local data (users, calls, session) on this browser? This cannot be undone.')
     if (!ok) return
-    const fresh = emptyData()
-    saveData(fresh)
+    const fresh = ensureAdminAndNormalize({ ...emptyData(), calls: sampleCalls() })
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh))
     setData(fresh)
-    setAuthView('register')
+    setAuthView('login')
     setActiveTab('dashboard')
+    setAuthError('')
+    setAuthNotice('Workspace reset. Sign in with the admin account.')
   }
 
   /* ------------------------------ Render: Auth ------------------------------ */
@@ -609,9 +710,7 @@ export default function App() {
               <form onSubmit={handleRegister}>
                 <h1 className="auth-title">Create account</h1>
                 <p className="auth-sub">
-                  {data.users.length === 0
-                    ? 'The first account becomes the Admin automatically.'
-                    : 'New accounts need Admin approval before they can sign in.'}
+                  New accounts need Admin approval before they can sign in.
                 </p>
                 <div className="form-group">
                   <label htmlFor="regName">Full name</label>
@@ -1031,7 +1130,7 @@ function AdminView({
           <div className="card-header">
             <div>
               <h2 className="card-title">User approvals</h2>
-              <p className="card-sub">Approve or reject pending registrations. First account is Admin by default.</p>
+              <p className="card-sub">Approve or reject pending registrations. Only the designated admin account has admin access.</p>
             </div>
             <span className="status-pill pending">{pending.length} pending</span>
           </div>
