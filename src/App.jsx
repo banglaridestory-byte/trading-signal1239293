@@ -1,43 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 
 /* ----------------------------- Constants/Utils ----------------------------- */
-const STORAGE_KEY = 'tsj_v1_data'
 const SESSION_TOKEN_KEY = 'tsj_v1_token'
 const ADMIN_EMAIL = 'admin@thesecretxau.xyz'
-const ADMIN_NAME = 'Admin'
 
 const STATUS = {
   ACTIVE: 'Entry Active',
   TP: 'TP Hit',
   SL: 'SL Hit',
   CANCELLED: 'Cancelled',
-}
-
-const emptyData = () => ({
-  calls: [],
-})
-
-function loadData() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) {
-      const seeded = { calls: sampleCalls() }
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(seeded))
-      return seeded
-    }
-    const parsed = JSON.parse(raw)
-    const data = { calls: Array.isArray(parsed?.calls) ? parsed.calls : [] }
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
-    return data
-  } catch {
-    return { calls: sampleCalls() }
-  }
-}
-
-function saveData(data) {
-  const clean = { calls: Array.isArray(data?.calls) ? data.calls : [] }
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(clean))
 }
 
 async function api(path, { method = 'GET', body, token } = {}) {
@@ -313,7 +285,7 @@ Write-Host "Next: In the app, go to Admin > Data Tools > Import JSON and select 
 
 /* --------------------------------- App --------------------------------- */
 export default function App() {
-  const [data, setData] = useState(() => loadData())
+  const [data, setData] = useState({ calls: [] })
   const [authView, setAuthView] = useState('login') // login | register
   const [authError, setAuthError] = useState('')
   const [authNotice, setAuthNotice] = useState('')
@@ -325,6 +297,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(null)
   const [adminUsers, setAdminUsers] = useState([])
   const [adminUsersLoading, setAdminUsersLoading] = useState(false)
+  const [callsLoading, setCallsLoading] = useState(false)
 
   // Login/register form state
   const [loginEmail, setLoginEmail] = useState('')
@@ -345,8 +318,6 @@ export default function App() {
   const [editingCall, setEditingCall] = useState(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
   const [notice, setNotice] = useState('')
-
-  useEffect(() => { saveData(data) }, [data])
 
   // Restore session from MongoDB-backed auth
   useEffect(() => {
@@ -374,13 +345,19 @@ export default function App() {
     return () => { cancelled = true }
   }, [])
 
-  // Seed demo calls for a fresh workspace (no calls yet) so the UI isn't empty.
-  useEffect(() => {
-    if (data.calls.length === 0) {
-      setData((d) => (d.calls.length === 0 ? { ...d, calls: sampleCalls() } : d))
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  if (sessionLoading) {
+    return (
+      <div className="app">
+        <div className="auth-wrap">
+          <div className="auth-card" style={{ textAlign: 'center' }}>
+            <div className="brand-mark" style={{ margin: '0 auto 16px' }}>TS</div>
+            <div style={{ color: '#d6d6d6', fontWeight: 600 }}>Loading...</div>
+            <div style={{ color: '#777', fontSize: 13, marginTop: 8 }}>Checking session</div>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   const isAdmin = !!currentUser && currentUser.role === 'admin' && normalizeEmail(currentUser.email) === ADMIN_EMAIL
   const pendingUsers = useMemo(() => adminUsers.filter((u) => u.status === 'pending'), [adminUsers])
@@ -467,8 +444,34 @@ export default function App() {
     setToken('')
     setCurrentUser(null)
     setAdminUsers([])
+    setData({ calls: [] })
     setActiveTab('dashboard')
   }
+
+  async function loadCalls() {
+    if (!token) return
+    setCallsLoading(true)
+    try {
+      const res = await api('/api/calls', { token })
+      setData({ calls: Array.isArray(res.calls) ? res.calls : [] })
+    } catch (err) {
+      showNotice(err.message || 'Failed to load calls.')
+      if (err.status === 401) {
+        localStorage.removeItem(SESSION_TOKEN_KEY)
+        setToken('')
+        setCurrentUser(null)
+      }
+    } finally {
+      setCallsLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (token && currentUser) {
+      loadCalls()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, currentUser?.id])
 
   /* ------------------------------ Admin actions ----------------------------- */
   async function loadAdminUsers() {
@@ -480,9 +483,7 @@ export default function App() {
     } catch (err) {
       showNotice(err.message || 'Failed to load users.')
       if (err.status === 401 || err.status === 403) {
-        localStorage.removeItem(SESSION_TOKEN_KEY)
-        setToken('')
-        setCurrentUser(null)
+        // keep session handling simple
       }
     } finally {
       setAdminUsersLoading(false)
@@ -490,16 +491,16 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (isAdmin && activeTab === 'admin') loadAdminUsers()
+    if (isAdmin) loadAdminUsers()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAdmin, activeTab])
+  }, [isAdmin, token])
 
   async function setUserStatus(userId, status) {
     try {
       const action = status === 'approved' ? 'approve' : 'reject'
       await api('/api/admin-users', { method: 'POST', token, body: { action, userId } })
       await loadAdminUsers()
-      showNotice(status === 'approved' ? 'User approved.' : 'User rejected.')
+      showNotice(status === 'approved' ? 'User approved. They can now log in.' : 'User rejected.')
     } catch (err) {
       showNotice(err.message || 'Action failed.')
     }
@@ -517,19 +518,33 @@ export default function App() {
     }
   }
 
-  function upsertCall(call) {
-    setData((d) => {
-      const exists = d.calls.some((c) => c.id === call.id)
-      return {
-        ...d,
-        calls: exists ? d.calls.map((c) => (c.id === call.id ? call : c)) : [call, ...d.calls],
+  async function upsertCall(call) {
+    try {
+      if (editingCall) {
+        const res = await api('/api/calls', { method: 'PUT', token, body: { ...call, id: editingCall.id } })
+        setData((d) => ({ calls: d.calls.map((c) => (c.id === editingCall.id ? res.call : c)) }))
+        showNotice('Call updated.')
+      } else {
+        const res = await api('/api/calls', { method: 'POST', token, body: call })
+        setData((d) => ({ calls: [res.call, ...d.calls] }))
+        showNotice('Call added.')
       }
-    })
+      setShowCallModal(false)
+      setEditingCall(null)
+    } catch (err) {
+      window.alert(err.message || 'Failed to save call.')
+    }
   }
 
-  function removeCall(id) {
-    setData((d) => ({ ...d, calls: d.calls.filter((c) => c.id !== id) }))
-    setConfirmDeleteId(null)
+  async function removeCall(id) {
+    try {
+      await api(`/api/calls?id=${encodeURIComponent(id)}`, { method: 'DELETE', token })
+      setData((d) => ({ calls: d.calls.filter((c) => c.id !== id) }))
+      setConfirmDeleteId(null)
+      showNotice('Call deleted.')
+    } catch (err) {
+      window.alert(err.message || 'Failed to delete call.')
+    }
   }
 
   function exportCalls() {
@@ -553,28 +568,23 @@ export default function App() {
     try {
       const text = await file.text()
       const parsed = JSON.parse(text)
-      if (mode === 'calls') {
-        const incoming = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.calls) ? parsed.calls : null)
-        if (!incoming) throw new Error('Invalid file: expected a calls array or an object with a "calls" array.')
-        const cleaned = incoming.map(normalizeImportedCall).filter(Boolean)
-        if (cleaned.length === 0) throw new Error('No valid calls found in the file.')
-        setData((d) => {
-          const byId = new Map(d.calls.map((c) => [c.id, c]))
-          for (const c of cleaned) byId.set(c.id, { ...byId.get(c.id), ...c })
-          return { ...d, calls: Array.from(byId.values()) }
-        })
-        showNotice(`Imported ${cleaned.length} call(s).`)
-      } else {
-        // full restore
-        const next = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed
-        if (!Array.isArray(next.users) || !Array.isArray(next.calls)) {
-          throw new Error('Invalid backup file format.')
-        }
-        // Restore calls only (credentials/users are stored in MongoDB).
-        const importedCalls = Array.isArray(next.calls) ? next.calls.map(normalizeImportedCall).filter(Boolean) : []
-        setData({ calls: importedCalls })
-        showNotice('Backup imported (calls restored). User accounts remain in MongoDB.')
+      const incoming = mode === 'calls'
+        ? (Array.isArray(parsed) ? parsed : (Array.isArray(parsed.calls) ? parsed.calls : null))
+        : (Array.isArray(parsed?.data?.calls) ? parsed.data.calls : (Array.isArray(parsed?.calls) ? parsed.calls : null))
+
+      if (!incoming) throw new Error('Invalid file: expected a calls array or backup with calls.')
+      const cleaned = incoming.map(normalizeImportedCall).filter(Boolean)
+      if (cleaned.length === 0) throw new Error('No valid calls found in the file.')
+
+      let okCount = 0
+      for (const c of cleaned) {
+        const payload = { ...c }
+        delete payload.id // let MongoDB create IDs; avoids invalid ObjectId issues
+        await api('/api/calls', { method: 'POST', token, body: payload })
+        okCount++
       }
+      await loadCalls()
+      showNotice(`Imported ${okCount} call(s) to MongoDB.`)
     } catch (err) {
       window.alert(`Import failed: ${err.message || err}`)
     }
@@ -603,14 +613,20 @@ export default function App() {
     }
   }
 
-  function resetWorkspace() {
-    const ok = window.confirm('Reset local call data on this browser? User accounts/credentials stay in MongoDB.')
+  async function resetWorkspace() {
+    const ok = window.confirm('This will delete ALL trading calls from MongoDB. User accounts will remain. Continue?')
     if (!ok) return
-    const fresh = { calls: sampleCalls() }
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh))
-    setData(fresh)
-    setActiveTab('dashboard')
-    showNotice('Local call data reset. Credentials remain in MongoDB.')
+    try {
+      // delete calls one by one (simple, no bulk endpoint)
+      const ids = data.calls.map(c => c.id)
+      for (const id of ids) {
+        await api(`/api/calls?id=${encodeURIComponent(id)}`, { method: 'DELETE', token })
+      }
+      setData({ calls: [] })
+      showNotice('All calls deleted from MongoDB.')
+    } catch (err) {
+      window.alert(err.message || 'Failed to reset calls.')
+    }
   }
 
   /* ------------------------------ Render: Auth ------------------------------ */
@@ -683,7 +699,7 @@ export default function App() {
             )}
 
             <p className="auth-note">
-              Credentials are saved in MongoDB. Trading calls/journal data stays in this browser's localStorage. Admin: admin@thesecretxau.xyz
+              Accounts/credentials and trading calls are saved in MongoDB. After signup, admin must approve your account before you can log in.
             </p>
           </motion.div>
         </div>
@@ -704,9 +720,9 @@ export default function App() {
             </div>
           </div>
           <div className="topbar-right">
-            {isAdmin && pendingUsers.length > 0 && (
-              <button className="btn btn-ghost btn-sm" onClick={() => setActiveTab('admin')}>
-                <span style={{ width: 7, height: 7, borderRadius: 99, background: '#ffb300', boxShadow: '0 0 8px rgba(255,179,0,0.8)' }} />
+            {isAdmin && (
+              <button className="btn btn-ghost btn-sm" onClick={() => { setActiveTab('admin'); loadAdminUsers(); }}>
+                <span style={{ width: 7, height: 7, borderRadius: 99, background: pendingUsers.length > 0 ? '#ffb300' : '#555', boxShadow: pendingUsers.length > 0 ? '0 0 8px rgba(255,179,0,0.8)' : 'none' }} />
                 {pendingUsers.length} pending
               </button>
             )}
@@ -724,7 +740,7 @@ export default function App() {
         <div className="section-tabs">
           <button className={`pill ${activeTab === 'dashboard' ? 'active' : ''}`} onClick={() => setActiveTab('dashboard')}>Dashboard</button>
           {isAdmin && (
-            <button className={`pill ${activeTab === 'admin' ? 'active' : ''}`} onClick={() => setActiveTab('admin')}>
+            <button className={`pill ${activeTab === 'admin' ? 'active' : ''}`} onClick={() => { setActiveTab('admin'); loadAdminUsers(); }}>
               Admin Panel {pendingUsers.length > 0 ? `(${pendingUsers.length})` : ''}
             </button>
           )}
@@ -745,6 +761,8 @@ export default function App() {
         </AnimatePresence>
 
         {activeTab === 'dashboard' && (
+        <>
+          {callsLoading && <div className="text-muted" style={{ marginBottom: 12, fontSize: 13 }}>Syncing calls from MongoDB...</div>}
           <DashboardView
             stats={stats}
             range={range}
@@ -763,6 +781,7 @@ export default function App() {
             onEdit={(call) => { setEditingCall(call); setShowCallModal(true) }}
             onDelete={(id) => setConfirmDeleteId(id)}
           />
+        </>
         )}
 
         {activeTab === 'admin' && isAdmin && (
@@ -791,12 +810,7 @@ export default function App() {
               key={editingCall ? editingCall.id : 'new'}
               initial={editingCall}
               onClose={() => { setShowCallModal(false); setEditingCall(null) }}
-              onSave={(call) => {
-                upsertCall(call)
-                setShowCallModal(false)
-                setEditingCall(null)
-                showNotice(editingCall ? 'Call updated.' : 'Call added.')
-              }}
+              onSave={(call) => { upsertCall(call) }}
             />
           )}
         </AnimatePresence>
@@ -805,18 +819,18 @@ export default function App() {
           {confirmDeleteId && isAdmin && (
             <ConfirmModal
               title="Delete call?"
-              message="This will permanently remove the call from this browser's local data."
+              message="This will permanently delete the call from MongoDB."
               confirmLabel="Delete"
               danger
               onCancel={() => setConfirmDeleteId(null)}
-              onConfirm={() => { removeCall(confirmDeleteId); showNotice('Call deleted.') }}
+              onConfirm={() => { removeCall(confirmDeleteId) }}
             />
           )}
         </AnimatePresence>
 
         <footer style={{ marginTop: 40, padding: '20px 4px', borderTop: '1px solid #141414', color: '#666', fontSize: 12, display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-          <span>Trading Signals & Journal · LocalStorage mode</span>
-          <span style={{ color: '#4a4a4a' }}>Data stays in this browser</span>
+          <span>Trading Signals & Journal ? MongoDB Auth + MongoDB Calls</span>
+          <span style={{ color: '#4a4a4a' }}>Credentials & calls stored in MongoDB</span>
         </footer>
       </div>
     </div>
@@ -1080,7 +1094,7 @@ function AdminView({
           <div className="card-header">
             <div>
               <h2 className="card-title">User approvals</h2>
-              <p className="card-sub">Approve or reject pending registrations. Credentials are stored in MongoDB. Only the designated admin account has admin access.</p>
+              <p className="card-sub">New account requests appear here. Approve to allow login, reject to block. Only admin@thesecretxau.xyz has admin access.</p>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               <button className="btn btn-ghost btn-sm" onClick={onRefreshUsers}>{usersLoading ? 'Refreshing...' : 'Refresh'}</button>
@@ -1128,7 +1142,7 @@ function AdminView({
           <div className="card-header">
             <div>
               <h2 className="card-title">Quick actions</h2>
-              <p className="card-sub">Manage calls and local data for this browser.</p>
+              <p className="card-sub">Manage calls and user approvals. Data is stored in MongoDB.</p>
             </div>
           </div>
 
@@ -1143,7 +1157,7 @@ function AdminView({
           <div>
             <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Import JSON</div>
             <p className="helper-note" style={{ marginTop: 0 }}>
-              Import a calls export (merges by call ID) or restore a full backup. Import is local to this browser.
+              Import calls JSON and save them to MongoDB. Backup import also restores calls to MongoDB.
             </p>
             <div className="helper-actions">
               <button className="btn btn-ghost btn-sm" onClick={() => triggerImport('calls')}>Import calls JSON</button>
@@ -1156,8 +1170,8 @@ function AdminView({
 
           <div>
             <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6, color: '#ff8a9a' }}>Danger zone</div>
-            <p className="helper-note" style={{ marginTop: 0 }}>Clears all users, calls, and session from this browser's localStorage.</p>
-            <button className="btn btn-danger btn-sm" onClick={onReset}>Reset local workspace</button>
+            <p className="helper-note" style={{ marginTop: 0 }}>Deletes all trading calls from MongoDB. User accounts remain.</p>
+            <button className="btn btn-danger btn-sm" onClick={onReset}>Delete all calls (MongoDB)</button>
           </div>
         </div>
       </div>
@@ -1166,7 +1180,7 @@ function AdminView({
         <div className="card-header">
           <div>
             <h2 className="card-title">Manage calls</h2>
-            <p className="card-sub">Edit status/TP/SL or remove calls. Showing newest first.</p>
+            <p className="card-sub">Edit status/TP/SL or remove calls. Changes are saved to MongoDB.</p>
           </div>
           <span className="text-muted" style={{ fontSize: 12 }}>{calls.length} total</span>
         </div>
