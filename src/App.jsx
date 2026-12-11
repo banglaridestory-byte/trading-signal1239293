@@ -3,8 +3,8 @@ import { AnimatePresence, motion } from 'framer-motion'
 
 /* ----------------------------- Constants/Utils ----------------------------- */
 const STORAGE_KEY = 'tsj_v1_data'
+const SESSION_TOKEN_KEY = 'tsj_v1_token'
 const ADMIN_EMAIL = 'admin@thesecretxau.xyz'
-const ADMIN_PASSWORD = 'Amiya@1919'
 const ADMIN_NAME = 'Admin'
 
 const STATUS = {
@@ -15,119 +15,52 @@ const STATUS = {
 }
 
 const emptyData = () => ({
-  users: [],
   calls: [],
-  sessionUserId: null,
 })
-
-function ensureAdminAndNormalize(data) {
-  const base = data && typeof data === 'object' ? data : emptyData()
-  const rawUsers = Array.isArray(base.users) ? base.users : []
-  const now = Date.now()
-
-  // Normalize users and enforce role rules:
-  // - Only admin@thesecretxau.xyz is admin
-  // - Everyone else is a member (never admin)
-  const users = rawUsers.map((u) => {
-    const email = normalizeEmail(u?.email)
-    const isFixedAdmin = email === ADMIN_EMAIL
-    return {
-      id: String(u?.id || uid('user')),
-      name: String(u?.name || (isFixedAdmin ? ADMIN_NAME : 'User')).trim() || (isFixedAdmin ? ADMIN_NAME : 'User'),
-      email,
-      passwordHash: String(u?.passwordHash || ''),
-      role: isFixedAdmin ? 'admin' : 'member',
-      status: isFixedAdmin ? 'approved' : (u?.status === 'approved' || u?.status === 'rejected' ? u.status : 'pending'),
-      createdAt: Number(u?.createdAt) || now,
-    }
-  }).filter((u) => u.email)
-
-  // Ensure fixed admin exists
-  let admin = users.find((u) => u.email === ADMIN_EMAIL)
-  if (!admin) {
-    admin = {
-      id: uid('user'),
-      name: ADMIN_NAME,
-      email: ADMIN_EMAIL,
-      passwordHash: hashPassword(ADMIN_PASSWORD),
-      role: 'admin',
-      status: 'approved',
-      createdAt: now,
-    }
-    users.unshift(admin)
-  } else {
-    // Ensure fixed admin credentials/flags are correct
-    admin.name = admin.name || ADMIN_NAME
-    admin.role = 'admin'
-    admin.status = 'approved'
-    // If password hash is missing or doesn't match the configured admin password, reset it to the configured one.
-    if (admin.passwordHash !== hashPassword(ADMIN_PASSWORD)) {
-      // Only force-reset when it's clearly invalid/empty; but user asked to set this password.
-      // Force-set to ensure requested admin access works.
-      admin.passwordHash = hashPassword(ADMIN_PASSWORD)
-    }
-  }
-
-  // If any other user was marked admin, they were downgraded above.
-  // Also de-duplicate by email (keep first non-admin, but admin is fixed).
-  const seen = new Set()
-  const deduped = []
-  for (const u of users) {
-    if (seen.has(u.email)) continue
-    seen.add(u.email)
-    deduped.push(u)
-  }
-
-  const sessionUserId = deduped.some((u) => u.id === base.sessionUserId && u.status === 'approved')
-    ? base.sessionUserId
-    : null
-
-  const calls = Array.isArray(base.calls) ? base.calls : []
-  return { users: deduped, calls, sessionUserId }
-}
 
 function loadData() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) {
-      const seeded = ensureAdminAndNormalize({ ...emptyData(), calls: sampleCalls() })
+      const seeded = { calls: sampleCalls() }
       localStorage.setItem(STORAGE_KEY, JSON.stringify(seeded))
       return seeded
     }
     const parsed = JSON.parse(raw)
-    const normalized = ensureAdminAndNormalize({
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      calls: Array.isArray(parsed.calls) ? parsed.calls : [],
-      sessionUserId: parsed.sessionUserId || null,
-    })
-    // Persist normalization (fixes broken admin/role issues)
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized))
-    return normalized
+    const data = { calls: Array.isArray(parsed?.calls) ? parsed.calls : [] }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+    return data
   } catch {
-    const seeded = ensureAdminAndNormalize({ ...emptyData(), calls: sampleCalls() })
-    return seeded
+    return { calls: sampleCalls() }
   }
 }
 
 function saveData(data) {
-  const normalized = ensureAdminAndNormalize(data)
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized))
+  const clean = { calls: Array.isArray(data?.calls) ? data.calls : [] }
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(clean))
+}
+
+async function api(path, { method = 'GET', body, token } = {}) {
+  const res = await fetch(path, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const payload = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const err = new Error(payload.error || `Request failed (${res.status})`)
+    err.status = res.status
+    err.payload = payload
+    throw err
+  }
+  return payload
 }
 
 function uid(prefix = 'id') {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`
-}
-
-function hashPassword(pw) {
-  // Lightweight local obfuscation (NOT secure for real production auth).
-  // For this localStorage-only demo app it avoids storing plain text.
-  let hash = 0
-  const str = `tsj::${pw}::salt`
-  for (let i = 0; i < str.length; i++) {
-    hash = (hash << 5) - hash + str.charCodeAt(i)
-    hash |= 0
-  }
-  return `h${Math.abs(hash)}_${btoa(unescape(encodeURIComponent(str))).slice(0, 24)}`
 }
 
 function normalizeEmail(email) {
@@ -384,6 +317,14 @@ export default function App() {
   const [authView, setAuthView] = useState('login') // login | register
   const [authError, setAuthError] = useState('')
   const [authNotice, setAuthNotice] = useState('')
+  const [authLoading, setAuthLoading] = useState(false)
+  const [sessionLoading, setSessionLoading] = useState(true)
+
+  // Auth/session (credentials stored in MongoDB via /api)
+  const [token, setToken] = useState(() => localStorage.getItem(SESSION_TOKEN_KEY) || '')
+  const [currentUser, setCurrentUser] = useState(null)
+  const [adminUsers, setAdminUsers] = useState([])
+  const [adminUsersLoading, setAdminUsersLoading] = useState(false)
 
   // Login/register form state
   const [loginEmail, setLoginEmail] = useState('')
@@ -407,6 +348,32 @@ export default function App() {
 
   useEffect(() => { saveData(data) }, [data])
 
+  // Restore session from MongoDB-backed auth
+  useEffect(() => {
+    let cancelled = false
+    async function restore() {
+      const t = localStorage.getItem(SESSION_TOKEN_KEY) || ''
+      if (!t) {
+        if (!cancelled) { setSessionLoading(false); setCurrentUser(null); }
+        return
+      }
+      try {
+        const res = await api('/api/auth-me', { token: t })
+        if (!cancelled) {
+          setToken(t)
+          setCurrentUser(res.user)
+        }
+      } catch {
+        localStorage.removeItem(SESSION_TOKEN_KEY)
+        if (!cancelled) { setToken(''); setCurrentUser(null) }
+      } finally {
+        if (!cancelled) setSessionLoading(false)
+      }
+    }
+    restore()
+    return () => { cancelled = true }
+  }, [])
+
   // Seed demo calls for a fresh workspace (no calls yet) so the UI isn't empty.
   useEffect(() => {
     if (data.calls.length === 0) {
@@ -415,16 +382,8 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const currentUser = useMemo(
-    () => data.users.find((u) => u.id === data.sessionUserId) || null,
-    [data.users, data.sessionUserId]
-  )
-  const isAdmin = !!currentUser && currentUser.role === 'admin'
-
-  const pendingUsers = useMemo(
-    () => data.users.filter((u) => u.status === 'pending'),
-    [data.users]
-  )
+  const isAdmin = !!currentUser && currentUser.role === 'admin' && normalizeEmail(currentUser.email) === ADMIN_EMAIL
+  const pendingUsers = useMemo(() => adminUsers.filter((u) => u.status === 'pending'), [adminUsers])
 
   const filteredCalls = useMemo(() => {
     return data.calls
@@ -450,11 +409,10 @@ export default function App() {
   }
 
   /* ------------------------------ Auth actions ------------------------------ */
-  function handleRegister(e) {
+  async function handleRegister(e) {
     e.preventDefault()
     setAuthError('')
     setAuthNotice('')
-
     const name = regName.trim()
     const email = normalizeEmail(regEmail)
     const password = regPassword
@@ -464,103 +422,99 @@ export default function App() {
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setAuthError('Please enter a valid email address.')
     if (password.length < 6) return setAuthError('Password must be at least 6 characters.')
     if (password !== password2) return setAuthError('Passwords do not match.')
+    if (email === ADMIN_EMAIL) return setAuthError('This email is reserved for the admin account. Please sign in instead.')
 
-    // Block public registration of the fixed admin email
-    if (email === ADMIN_EMAIL) {
-      return setAuthError('This email is reserved for the admin account. Please sign in instead.')
+    setAuthLoading(true)
+    try {
+      const res = await api('/api/auth-register', { method: 'POST', body: { name, email, password } })
+      setAuthView('login')
+      setAuthNotice(res.message || 'Account created. Your account is pending admin approval before you can log in.')
+      setRegName(''); setRegEmail(''); setRegPassword(''); setRegPassword2('')
+      setLoginEmail(email)
+    } catch (err) {
+      setAuthError(err.message || 'Registration failed.')
+    } finally {
+      setAuthLoading(false)
     }
-
-    const exists = data.users.some((u) => normalizeEmail(u.email) === email)
-    if (exists) return setAuthError('An account with this email already exists.')
-
-    const newUser = {
-      id: uid('user'),
-      name,
-      email,
-      passwordHash: hashPassword(password),
-      role: 'member',
-      status: 'pending',
-      createdAt: Date.now(),
-    }
-
-    setData((d) => ({
-      ...d,
-      users: [...d.users, newUser],
-    }))
-
-    setAuthView('login')
-    setAuthNotice('Account created. Your account is pending admin approval before you can log in.')
-    setRegName(''); setRegEmail(''); setRegPassword(''); setRegPassword2('')
   }
 
-  function handleLogin(e) {
+  async function handleLogin(e) {
     e.preventDefault()
     setAuthError('')
     setAuthNotice('')
     const email = normalizeEmail(loginEmail)
     const password = loginPassword
+    if (!email || !password) return setAuthError('Email and password are required.')
 
-    // Ensure the fixed admin can always sign in with the configured credentials.
-    if (email === ADMIN_EMAIL) {
-      if (password !== ADMIN_PASSWORD) return setAuthError('Incorrect password.')
-      setData((d) => {
-        const normalized = ensureAdminAndNormalize(d)
-        const admin = normalized.users.find((u) => u.email === ADMIN_EMAIL)
-        // Make sure stored hash matches configured password
-        const users = normalized.users.map((u) =>
-          u.email === ADMIN_EMAIL ? { ...u, passwordHash: hashPassword(ADMIN_PASSWORD), role: 'admin', status: 'approved', name: u.name || ADMIN_NAME } : u
-        )
-        return { ...normalized, users, sessionUserId: admin ? admin.id : null }
-      })
+    setAuthLoading(true)
+    try {
+      const res = await api('/api/auth-login', { method: 'POST', body: { email, password } })
+      localStorage.setItem(SESSION_TOKEN_KEY, res.token)
+      setToken(res.token)
+      setCurrentUser(res.user)
       setLoginPassword('')
-      return
+      setActiveTab('dashboard')
+    } catch (err) {
+      setAuthError(err.message || 'Login failed.')
+    } finally {
+      setAuthLoading(false)
     }
-
-    const user = data.users.find((u) => normalizeEmail(u.email) === email)
-    if (!user) return setAuthError('No account found for this email.')
-    if (user.passwordHash !== hashPassword(password)) return setAuthError('Incorrect password.')
-    if (user.status !== 'approved') {
-      return setAuthError(user.status === 'pending'
-        ? 'Your account is pending admin approval.'
-        : 'Your account was rejected. Contact the admin.')
-    }
-    // Safety: never allow non-admin email to gain admin role
-    if (user.role === 'admin' && email !== ADMIN_EMAIL) {
-      setData((d) => ({
-        ...d,
-        users: d.users.map((u) => (u.id === user.id ? { ...u, role: 'member' } : u)),
-      }))
-    }
-    setData((d) => ({ ...d, sessionUserId: user.id }))
-    setLoginPassword('')
   }
 
-  function logout() {
-    setData((d) => ({ ...d, sessionUserId: null }))
+  async function logout() {
+    try { if (token) await api('/api/auth-logout', { method: 'POST', token }) } catch {}
+    localStorage.removeItem(SESSION_TOKEN_KEY)
+    setToken('')
+    setCurrentUser(null)
+    setAdminUsers([])
     setActiveTab('dashboard')
   }
 
   /* ------------------------------ Admin actions ----------------------------- */
-  function setUserStatus(userId, status) {
-    setData((d) => ({
-      ...d,
-      users: d.users.map((u) => (u.id === userId ? { ...u, status } : u)),
-      // if rejecting a logged-in user somehow, also clear session
-      sessionUserId: (d.sessionUserId === userId && status !== 'approved') ? null : d.sessionUserId,
-    }))
+  async function loadAdminUsers() {
+    if (!token) return
+    setAdminUsersLoading(true)
+    try {
+      const res = await api('/api/admin-users', { token })
+      setAdminUsers(Array.isArray(res.users) ? res.users : [])
+    } catch (err) {
+      showNotice(err.message || 'Failed to load users.')
+      if (err.status === 401 || err.status === 403) {
+        localStorage.removeItem(SESSION_TOKEN_KEY)
+        setToken('')
+        setCurrentUser(null)
+      }
+    } finally {
+      setAdminUsersLoading(false)
+    }
   }
 
-  function deleteUser(userId) {
-    setData((d) => {
-      const target = d.users.find((u) => u.id === userId)
-      if (!target) return d
-      if (target.role === 'admin') return d // don't delete admin
-      return {
-        ...d,
-        users: d.users.filter((u) => u.id !== userId),
-        sessionUserId: d.sessionUserId === userId ? null : d.sessionUserId,
-      }
-    })
+  useEffect(() => {
+    if (isAdmin && activeTab === 'admin') loadAdminUsers()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, activeTab])
+
+  async function setUserStatus(userId, status) {
+    try {
+      const action = status === 'approved' ? 'approve' : 'reject'
+      await api('/api/admin-users', { method: 'POST', token, body: { action, userId } })
+      await loadAdminUsers()
+      showNotice(status === 'approved' ? 'User approved.' : 'User rejected.')
+    } catch (err) {
+      showNotice(err.message || 'Action failed.')
+    }
+  }
+
+  async function deleteUser(userId) {
+    const ok = window.confirm('Remove this user account?')
+    if (!ok) return
+    try {
+      await api('/api/admin-users', { method: 'POST', token, body: { action: 'delete', userId } })
+      await loadAdminUsers()
+      showNotice('User removed.')
+    } catch (err) {
+      showNotice(err.message || 'Delete failed.')
+    }
   }
 
   function upsertCall(call) {
@@ -616,14 +570,10 @@ export default function App() {
         if (!Array.isArray(next.users) || !Array.isArray(next.calls)) {
           throw new Error('Invalid backup file format.')
         }
-        // keep current session if possible, but always normalize roles/admin
-        const normalized = ensureAdminAndNormalize({
-          users: next.users,
-          calls: next.calls.map(normalizeImportedCall).filter(Boolean),
-          sessionUserId: next.sessionUserId && next.users.some(u => u.id === next.sessionUserId) ? next.sessionUserId : data.sessionUserId,
-        })
-        setData(normalized)
-        showNotice('Backup imported.')
+        // Restore calls only (credentials/users are stored in MongoDB).
+        const importedCalls = Array.isArray(next.calls) ? next.calls.map(normalizeImportedCall).filter(Boolean) : []
+        setData({ calls: importedCalls })
+        showNotice('Backup imported (calls restored). User accounts remain in MongoDB.')
       }
     } catch (err) {
       window.alert(`Import failed: ${err.message || err}`)
@@ -654,15 +604,13 @@ export default function App() {
   }
 
   function resetWorkspace() {
-    const ok = window.confirm('Reset all local data (users, calls, session) on this browser? This cannot be undone.')
+    const ok = window.confirm('Reset local call data on this browser? User accounts/credentials stay in MongoDB.')
     if (!ok) return
-    const fresh = ensureAdminAndNormalize({ ...emptyData(), calls: sampleCalls() })
+    const fresh = { calls: sampleCalls() }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh))
     setData(fresh)
-    setAuthView('login')
     setActiveTab('dashboard')
-    setAuthError('')
-    setAuthNotice('Workspace reset. Sign in with the admin account.')
+    showNotice('Local call data reset. Credentials remain in MongoDB.')
   }
 
   /* ------------------------------ Render: Auth ------------------------------ */
@@ -704,7 +652,7 @@ export default function App() {
                   <label htmlFor="loginPassword">Password</label>
                   <input id="loginPassword" type="password" autoComplete="current-password" value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} placeholder="Your password" />
                 </div>
-                <button type="submit" className="btn btn-primary" style={{ width: '100%', marginTop: 8 }}>Sign in</button>
+                <button type="submit" className="btn btn-primary" style={{ width: '100%', marginTop: 8 }} disabled={authLoading}>{authLoading ? 'Signing in...' : 'Sign in'}</button>
               </form>
             ) : (
               <form onSubmit={handleRegister}>
@@ -730,12 +678,12 @@ export default function App() {
                     <input id="regPassword2" type="password" autoComplete="new-password" value={regPassword2} onChange={(e) => setRegPassword2(e.target.value)} placeholder="Repeat password" />
                   </div>
                 </div>
-                <button type="submit" className="btn btn-primary" style={{ width: '100%', marginTop: 8 }}>Create account</button>
+                <button type="submit" className="btn btn-primary" style={{ width: '100%', marginTop: 8 }} disabled={authLoading}>{authLoading ? 'Creating account...' : 'Create account'}</button>
               </form>
             )}
 
             <p className="auth-note">
-              Local-only app: data is stored in this browser's localStorage. For real multi-user production use, connect a server-side auth & database.
+              Credentials are saved in MongoDB. Trading calls/journal data stays in this browser's localStorage. Admin: admin@thesecretxau.xyz
             </p>
           </motion.div>
         </div>
@@ -819,11 +767,13 @@ export default function App() {
 
         {activeTab === 'admin' && isAdmin && (
           <AdminView
-            users={data.users}
+            users={adminUsers}
+            usersLoading={adminUsersLoading}
             calls={data.calls}
             onApprove={(id) => setUserStatus(id, 'approved')}
             onReject={(id) => setUserStatus(id, 'rejected')}
             onDeleteUser={deleteUser}
+            onRefreshUsers={loadAdminUsers}
             onAddCall={() => { setEditingCall(null); setShowCallModal(true) }}
             onEditCall={(call) => { setEditingCall(call); setShowCallModal(true) }}
             onDeleteCall={(id) => setConfirmDeleteId(id)}
@@ -1089,8 +1039,8 @@ function Metric({ label, value, tone }) {
 
 /* -------------------------------- Admin View ------------------------------- */
 function AdminView({
-  users, calls,
-  onApprove, onReject, onDeleteUser,
+  users, usersLoading, calls,
+  onApprove, onReject, onDeleteUser, onRefreshUsers,
   onAddCall, onEditCall, onDeleteCall,
   onExportCalls, onExportAll, onImportCalls, onImportBackup, onReset,
 }) {
@@ -1130,12 +1080,17 @@ function AdminView({
           <div className="card-header">
             <div>
               <h2 className="card-title">User approvals</h2>
-              <p className="card-sub">Approve or reject pending registrations. Only the designated admin account has admin access.</p>
+              <p className="card-sub">Approve or reject pending registrations. Credentials are stored in MongoDB. Only the designated admin account has admin access.</p>
             </div>
-            <span className="status-pill pending">{pending.length} pending</span>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <button className="btn btn-ghost btn-sm" onClick={onRefreshUsers}>{usersLoading ? 'Refreshing...' : 'Refresh'}</button>
+              <span className="status-pill pending">{pending.length} pending</span>
+            </div>
           </div>
 
-          {users.length === 0 ? (
+          {usersLoading ? (
+            <div className="text-muted" style={{ fontSize: 13 }}>Loading users...</div>
+          ) : users.length === 0 ? (
             <div className="text-muted" style={{ fontSize: 13 }}>No users yet.</div>
           ) : (
             <div className="user-list">
