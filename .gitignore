@@ -26,3 +26,8 @@ dist-ssr
 calls-export.json
 trading-calls-export-*.json
 trading-journal-backup-*.json
+
+# Env
+.env
+.env.*
+!.env.example
